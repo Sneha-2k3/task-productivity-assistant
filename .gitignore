@@ -1,6 +1,7 @@
 # Environment variables and secrets
 .env
 .env.*
+!.env.example
 
 # Python virtual environments
 venv/
@@ -26,3 +27,17 @@ htmlcov/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local databases and generated data
+*.db
+*.sqlite
+*.sqlite3
+
+# Backup files
+*.backup
+*.bak
+
+# Build artifacts
+build/
+dist/
+*.egg-info/

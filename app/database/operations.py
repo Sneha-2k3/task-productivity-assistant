@@ -47,15 +47,30 @@ def add_task(
 
 def get_tasks(
     status: str = None,
-    priority: str = None
+    priority: str = None,
+    task_id: int = None,
+    title: str = None,
 ):
+    """
+    Retrieve tasks with optional filters:
+    task ID, title, status, and priority.
+    """
+
     connection = get_db_connection()
 
     try:
-        cursor = connection.cursor(dictionary=True)
+        cursor = connection.cursor(dictionary=True)  #Without dictionary=True, database results are generally returned as tuples.
 
         query = "SELECT * FROM tasks WHERE 1=1"
         values = []
+
+        if task_id is not None:
+            query += " AND task_id = %s"
+            values.append(task_id)
+
+        if title:
+            query += " AND LOWER(title) LIKE LOWER(%s)"
+            values.append(f"%{title.strip()}%")
 
         if status:
             query += " AND status = %s"

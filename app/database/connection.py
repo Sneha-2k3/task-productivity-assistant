@@ -5,7 +5,7 @@ from mysql.connector import Error
 from app.config import DB_CONFIG
 
 
-def get_db_connection():
+def get_db_connection(): #Establish connection to the MySQL database using the configuration from app/config.py
 
     try:
         connection = mysql.connector.connect(

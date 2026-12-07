@@ -1,5 +1,6 @@
 
 import json
+
 from langchain.tools import tool
 
 from app.database.operations import (
@@ -29,13 +30,14 @@ def add_task(
     """
     Create a new task.
 
-    Use this when the user asks to add, create, or remember a task.
-    Priority must be Low, Medium, or High.
-    Due date must use YYYY-MM-DD format, or be empty if not provided.
+    Priority accepts Low, Medium, or High (case-insensitive).
+    Due date must use YYYY-MM-DD format or be empty.
     """
 
-    if not title.strip():
+    if not title or not title.strip():
         return "Error: Task title cannot be empty."
+
+    priority = priority.strip().title() if priority else "Medium"
 
     if priority not in ["Low", "Medium", "High"]:
         return "Error: Priority must be Low, Medium, or High."
@@ -56,30 +58,45 @@ def add_task(
 
 @tool
 def get_tasks(
+    task_id: int = 0,
+    title: str = "",
     status: str = "",
     priority: str = "",
 ) -> str:
     """
     Retrieve tasks from the database.
 
-    Use this when the user asks to view, list, or find tasks.
+    Filters:
+    - task_id: retrieve one specific task.
+    - title: search task titles using partial matching.
+    - status: Pending, In Progress, or Completed.
+    - priority: Low, Medium, or High.
 
-    Optional status: Pending, In Progress, Completed.
-    Optional priority: Low, Medium, High.
-
-    Leave a filter empty to retrieve all values for that field.
+    Leave unused filters empty. Use task_id=0 when not filtering
+    by task ID.
     """
 
     valid_statuses = ["Pending", "In Progress", "Completed"]
     valid_priorities = ["Low", "Medium", "High"]
 
+    if task_id < 0:
+        return "Error: Task ID cannot be negative."
+
+    status = status.strip().title() if status else ""
+    priority = priority.strip().title() if priority else ""
+
     if status and status not in valid_statuses:
-        return "Error: Invalid task status."
+        return (
+            "Error: Status must be Pending, "
+            "In Progress, or Completed."
+        )
 
     if priority and priority not in valid_priorities:
-        return "Error: Invalid task priority."
+        return "Error: Priority must be Low, Medium, or High."
 
     result = db_get_tasks(
+        task_id=task_id if task_id > 0 else None,
+        title=title.strip() or None,
         status=status or None,
         priority=priority or None,
     )
@@ -103,14 +120,21 @@ def update_task(
     """
     Update an existing task.
 
-    Use this when the user asks to change a task's title,
-    description, priority, due date, or status.
+    Priority accepts Low, Medium, or High (case-insensitive).
+    Status accepts Pending, In Progress, or Completed
+    (case-insensitive).
 
-    Only provide fields the user wants to change.
+    Only provide fields that must be changed.
     """
 
-    valid_statuses = ["Pending", "In Progress", "Completed"]
+    if task_id <= 0:
+        return "Error: A valid task ID is required."
+
+    priority = priority.strip().title() if priority else ""
+    status = status.strip().title() if status else ""
+
     valid_priorities = ["Low", "Medium", "High"]
+    valid_statuses = ["Pending", "In Progress", "Completed"]
 
     if priority and priority not in valid_priorities:
         return "Error: Priority must be Low, Medium, or High."
@@ -140,15 +164,15 @@ def update_task(
 @tool
 def delete_task(task_id: int) -> str:
     """
-    Request deletion of a task.
+    Request deletion confirmation.
 
-    IMPORTANT:
-    This tool does NOT delete anything.
-    It only requests confirmation from the user.
-
-    The application must obtain explicit user confirmation
-    before calling the database deletion operation.
+    This tool does NOT delete the database record.
+    The application handles actual deletion after explicit
+    user confirmation.
     """
+
+    if task_id <= 0:
+        return "Error: A valid task ID is required."
 
     return format_result({
         "confirmation_required": True,
@@ -166,12 +190,7 @@ def delete_task(task_id: int) -> str:
 
 @tool
 def get_task_summary() -> str:
-    """
-    Get a summary of all tasks.
-
-    Use this when the user asks how many tasks exist,
-    how many are pending, completed, in progress, or overdue.
-    """
+    """Retrieve aggregate task statistics from the database."""
 
     result = db_get_task_summary()
 
@@ -197,5 +216,5 @@ management_tools = [
 ]
 
 
-# Combined list retained temporarily for compatibility.
+# Combined list retained for compatibility with existing imports.
 task_tools = query_tools + management_tools

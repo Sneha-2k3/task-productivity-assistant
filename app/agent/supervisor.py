@@ -1,11 +1,8 @@
 
 import json
-from typing import Literal, Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
-
-from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.memory import MemorySaver
 
 from langchain_core.messages import (
     SystemMessage,
@@ -14,126 +11,57 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
-from langchain_core.tools import tool
 from langchain_ollama import ChatOllama
 
-from app.config import OLLAMA_BASE_URL, OLLAMA_MODEL
+from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import MemorySaver
 
+from app.config import OLLAMA_BASE_URL, OLLAMA_MODEL
 from app.agent.state import SupervisorState
-from app.agent.prompts import SUPERVISOR_PROMPT
 
 from app.agent.agents.query_agent import query_agent
 from app.agent.agents.management_agent import management_agent
+
+from app.tools.registry import (
+    AGENT_TOOL_NAMES,
+    validate_agent_tool_access,
+    registry_summary,
+)
 
 
 # ============================================================
 # 1. EXECUTION PLAN SCHEMAS
 # ============================================================
-#
-# WHAT:
-# Define the structure of the Supervisor's execution plan.
-#
-# WHY:
-# Every execution step must contain both the specialist
-# name and its instruction.
-#
-# This avoids mismatched agent and instruction lists.
-#
-# Example:
-#
-# {
-#     "steps": [
-#         {
-#             "agent": "query_agent",
-#             "instruction": "Find the task titled learn docker."
-#         },
-#         {
-#             "agent": "management_agent",
-#             "instruction": "Change the identified task priority to Low."
-#         }
-#     ]
-# }
-#
-# Pydantic validates the plan before any specialist executes.
-# ============================================================
-
 
 class ExecutionStep(BaseModel):
-
-    agent: Literal[
-        "query_agent",
-        "management_agent",
-    ] = Field(
-        description="The specialist responsible for this step."
-    )
-
-    instruction: str = Field(
-        min_length=1,
-        description="The specific task assigned to the specialist."
-    )
+    agent: Literal["query_agent", "management_agent"]
+    instruction: str = Field(min_length=1)
 
 
 class ExecutionPlan(BaseModel):
-
     steps: list[ExecutionStep] = Field(
         default_factory=list,
         max_length=8,
-        description=(
-            "Ordered list of specialist operations. "
-            "Each step must contain an agent and instruction."
-        ),
     )
-
-    direct_response: str = Field(
-        default="",
-        description=(
-            "Direct response for requests that do not "
-            "require specialist execution."
-        ),
-    )
+    direct_response: str = ""
 
 
 # ============================================================
-# 2. PLANNING TOOL
-# ============================================================
-#
-# WHAT:
-# Provides the execution-plan schema to the Supervisor LLM.
-#
-# WHY:
-# The LLM must return a structured plan rather than
-# informal routing instructions.
-#
-# This tool only defines the plan.
-# It does not execute any database operation.
+# 2. SPECIALIST REGISTRY
 # ============================================================
 
+SPECIALISTS = {
+    "query_agent": query_agent,
+    "management_agent": management_agent,
+}
 
-@tool(args_schema=ExecutionPlan)
-def create_execution_plan(
-    steps: list[ExecutionStep],
-    direct_response: str = "",
-) -> str:
-    """Create an ordered plan for specialist execution."""
-
-    return "Execution plan received."
+for agent_name in SPECIALISTS:
+    validate_agent_tool_access(agent_name)
 
 
 # ============================================================
 # 3. LLM INITIALIZATION
 # ============================================================
-#
-# WHAT:
-# Initialize the local Ollama model used by the Supervisor.
-#
-# WHY:
-# The Supervisor uses the configured local model to
-# classify requests and create execution plans.
-#
-# We intentionally do not pass parallel_tool_calls because
-# the installed Ollama integration does not support it.
-# ============================================================
-
 
 supervisor_llm = ChatOllama(
     model=OLLAMA_MODEL,
@@ -141,50 +69,89 @@ supervisor_llm = ChatOllama(
     temperature=0,
 )
 
-planner_llm = supervisor_llm.bind_tools(
-    [create_execution_plan]
+planner_llm = supervisor_llm.with_structured_output(
+    ExecutionPlan,
+    method="json_schema",
 )
 
 
 # ============================================================
-# 4. SPECIALIST REGISTRY
-# ============================================================
-#
-# WHAT:
-# Maintain one mapping between specialist names and graphs.
-#
-# WHY:
-# The execution controller can dispatch any planned
-# specialist without separate workflow-specific functions.
+# 4. SUPERVISOR PROMPT
 # ============================================================
 
+def build_supervisor_prompt() -> str:
+    """Build supervisor instructions using the central registry."""
 
-SPECIALISTS = {
-    "query_agent": query_agent,
-    "management_agent": management_agent,
-}
+    registry = registry_summary()
+
+    return f"""
+You are the Supervisor of a Task Productivity Assistant.
+
+Your responsibility is to create an ordered execution plan.
+You do not execute database operations yourself.
+
+AVAILABLE SPECIALISTS
+
+1. query_agent
+   Registered tools: {list(AGENT_TOOL_NAMES["query_agent"])}
+   Responsibility: retrieve task records and task summaries.
+   Access: READ-ONLY.
+
+2. management_agent
+   Registered tools: {list(AGENT_TOOL_NAMES["management_agent"])}
+   Responsibility: create tasks, update tasks, and request deletion.
+   Access: CREATE and MODIFY.
+
+REGISTERED TOOL CATALOGUE
+
+{json.dumps(registry, indent=2)}
+
+PLANNING RULES
+
+1. Use query_agent for task retrieval and task summaries.
+
+2. Use management_agent for creating and modifying tasks.
+
+3. When an update or deletion refers to a task by title,
+   first use query_agent to identify the matching task.
+
+4. Pass the actual task ID from the query result to
+   management_agent. Never invent a task ID.
+
+5. When the user requests updated details after a modification,
+   add another query_agent step after the management step.
+
+6. The final verification step must retrieve the record again
+   from the database using its actual task ID.
+
+7. Do not treat an earlier query result as proof of the
+   current database state.
+
+8. Never assign a write operation to query_agent.
+
+9. Deletion only requests confirmation. The application handles
+   actual deletion after explicit user confirmation.
+
+10. Do not create unnecessary steps or repeat operations.
+
+11. For ordinary conversation that requires no tools,
+    return an empty steps list and provide direct_response.
+
+12. For an operational request, return all necessary steps.
+
+13. Return only the structured execution plan.
+"""
+
+
+SUPERVISOR_PROMPT = build_supervisor_prompt()
 
 
 # ============================================================
-# 5. RESULT HANDLING UTILITIES
+# 5. RESULT NORMALIZATION
 # ============================================================
-#
-# WHAT:
-# Normalize messages and tool results.
-#
-# WHY:
-# Specialist agents return a mixture of:
-#   - AIMessage
-#   - ToolMessage
-#   - JSON strings
-#
-# The Supervisor needs consistent Python structures
-# for validation, handoff, and final response handling.
-# ============================================================
-
 
 def clean_response(content: Any) -> str:
-    """Remove Qwen thinking content from a response."""
+    """Remove model thinking content from text responses."""
 
     if not isinstance(content, str):
         return str(content)
@@ -196,53 +163,42 @@ def clean_response(content: Any) -> str:
 
 
 def parse_tool_content(content: Any) -> Any:
-    """Convert JSON tool output into Python data."""
+    """Normalize tool output into Python data."""
 
     if isinstance(content, list):
-        parsed_parts = []
+        parts = []
 
         for part in content:
             if isinstance(part, dict) and "text" in part:
-                parsed_parts.append(part["text"])
+                parts.append(part["text"])
             else:
-                parsed_parts.append(part)
+                parts.append(str(part))
 
-        content = "\n".join(
-            str(part) for part in parsed_parts
-        )
+        content = "\n".join(parts)
 
     if not isinstance(content, str):
         return content
 
     try:
         return json.loads(content)
-
     except (json.JSONDecodeError, TypeError):
-        return {
-            "raw_result": content
-        }
+        return {"raw_result": content}
 
 
 def extract_tool_results(messages: list) -> list:
-    """Extract actual results returned by specialist tools."""
+    """Extract actual results returned by registered tools."""
 
-    results = []
-
-    for message in messages:
-
-        if isinstance(message, ToolMessage):
-            results.append(
-                parse_tool_content(message.content)
-            )
-
-    return results
+    return [
+        parse_tool_content(message.content)
+        for message in messages
+        if isinstance(message, ToolMessage)
+    ]
 
 
 def extract_agent_response(messages: list) -> str:
-    """Extract the latest final assistant response."""
+    """Extract the latest final specialist response."""
 
     for message in reversed(messages):
-
         if (
             isinstance(message, AIMessage)
             and not message.tool_calls
@@ -253,24 +209,24 @@ def extract_agent_response(messages: list) -> str:
     return ""
 
 
+def specialist_used_tools(messages: list) -> bool:
+    """Check whether the specialist actually executed a tool."""
+
+    return any(
+        isinstance(message, ToolMessage)
+        for message in messages
+    )
+
+
 def extract_task_records(value: Any) -> list[dict]:
-    """
-    Recursively extract task records from structured results.
-
-    A task record is identified by the presence of both
-    task_id and title.
-
-    These records can be passed to a subsequent specialist.
-    """
+    """Extract task records from nested tool results."""
 
     records = []
 
     if isinstance(value, list):
 
         for item in value:
-            records.extend(
-                extract_task_records(item)
-            )
+            records.extend(extract_task_records(item))
 
     elif isinstance(value, dict):
 
@@ -278,27 +234,45 @@ def extract_task_records(value: Any) -> list[dict]:
             records.append(value)
 
         else:
+            for item in value.values():
+                records.extend(extract_task_records(item))
 
-            for nested_value in value.values():
-                records.extend(
-                    extract_task_records(nested_value)
-                )
+    unique_records = {}
 
-    return records
+    for record in records:
+        unique_records[record["task_id"]] = record
+
+    return list(unique_records.values())
+
+
+def get_latest_query_records(execution_results: list) -> list[dict]:
+    """
+    Get task records from the latest successful query-agent step.
+
+    These records are supplied to management agents when they
+    need to identify a task for modification.
+    """
+
+    for result in reversed(execution_results):
+
+        if result.get("agent") != "query_agent":
+            continue
+
+        if not result.get("success"):
+            continue
+
+        records = extract_task_records(
+            result.get("tool_results", [])
+        )
+
+        if records:
+            return records
+
+    return []
 
 
 def has_failed_result(value: Any) -> bool:
-    """
-    Detect explicit failures in tool results.
-
-    Handles:
-      - success = False
-      - error fields
-      - error messages
-      - nested lists and dictionaries
-
-    A deletion confirmation request is not a failure.
-    """
+    """Detect explicit failures in tool results."""
 
     if isinstance(value, dict):
 
@@ -320,14 +294,12 @@ def has_failed_result(value: Any) -> bool:
         )
 
     if isinstance(value, list):
-
         return any(
             has_failed_result(item)
             for item in value
         )
 
     if isinstance(value, str):
-
         return value.strip().lower().startswith(
             ("error:", "failed:")
         )
@@ -335,55 +307,50 @@ def has_failed_result(value: Any) -> bool:
     return False
 
 
-def specialist_used_tools(messages: list) -> bool:
-    """Check whether the specialist actually invoked a tool."""
+# ============================================================
+# 6. PLAN VALIDATION
+# ============================================================
 
-    return any(
-        isinstance(message, ToolMessage)
-        for message in messages
-    )
+def validate_execution_plan(plan: ExecutionPlan) -> ExecutionPlan:
+    """Validate the execution plan before running specialists."""
 
+    if not isinstance(plan, ExecutionPlan):
+        plan = ExecutionPlan.model_validate(plan)
 
-def format_task_records(records: list[dict]) -> str:
-    """Format verified task records without another LLM call."""
-
-    lines = []
-
-    for record in records:
-
-        lines.append(
-            f"Task ID {record['task_id']}: "
-            f"{record['title']} "
-            f"(Status: {record.get('status', 'Unknown')}, "
-            f"Priority: {record.get('priority', 'Unknown')}, "
-            f"Due date: {record.get('due_date') or 'None'})"
+    if not plan.steps and not plan.direct_response.strip():
+        raise ValueError(
+            "Supervisor returned an empty plan "
+            "without a direct response."
         )
 
-    return "\n".join(lines)
+    for step in plan.steps:
+
+        if step.agent not in SPECIALISTS:
+            raise ValueError(
+                f"Unknown specialist: {step.agent}"
+            )
+
+        if step.agent not in AGENT_TOOL_NAMES:
+            raise ValueError(
+                f"No registered permissions for {step.agent}"
+            )
+
+        if not step.instruction.strip():
+            raise ValueError(
+                "An execution step has an empty instruction."
+            )
+
+        validate_agent_tool_access(step.agent)
+
+    return plan
 
 
 # ============================================================
-# 6. PLANNING NODE
+# 7. PLANNING NODE
 # ============================================================
-#
-# WHAT:
-# Read the latest user request and generate an execution plan.
-#
-# WHY:
-# Planning is separated from execution.
-#
-# The Supervisor decides WHAT needs to happen.
-# LangGraph controls HOW the planned steps are executed.
-#
-# No database operations happen in this node.
-# ============================================================
-
 
 def plan_execution(state: SupervisorState):
-
-    # --------------------------------------------------------
-    # 6.1 Identify the latest user request
-    # --------------------------------------------------------
+    """Generate and validate the structured execution plan."""
 
     original_request = next(
         (
@@ -395,48 +362,50 @@ def plan_execution(state: SupervisorState):
     )
 
     if not original_request:
-        raise ValueError(
-            "Cannot create a plan because no user request was found."
+        raise ValueError("No user request was found.")
+
+    messages = [
+        SystemMessage(content=SUPERVISOR_PROMPT),
+        HumanMessage(content=original_request),
+    ]
+
+    last_error = None
+    plan = None
+
+    # Initial attempt plus one correction attempt.
+    for attempt in range(2):
+
+        try:
+            response = planner_llm.invoke(messages)
+
+            plan = validate_execution_plan(response)
+            break
+
+        except (ValidationError, ValueError, TypeError) as error:
+
+            last_error = error
+
+            if attempt == 0:
+                messages.append(
+                    HumanMessage(
+                        content=(
+                            "Your previous execution plan was invalid.\n"
+                            f"Validation error: {error}\n"
+                            "Create a corrected plan for the original request."
+                        )
+                    )
+                )
+
+    if plan is None:
+        raise RuntimeError(
+            "Supervisor could not create a valid execution plan "
+            f"after two attempts. Last error: {last_error}"
         )
-
-    # --------------------------------------------------------
-    # 6.2 Generate the execution plan
-    # --------------------------------------------------------
-
-    response = planner_llm.invoke(
-        [
-            SystemMessage(content=SUPERVISOR_PROMPT),
-            *state["messages"],
-        ]
-    )
-
-    # Exactly one planning call is required.
-    if len(response.tool_calls) != 1:
-        raise ValueError(
-            "Supervisor did not return exactly one execution plan."
-        )
-
-    # --------------------------------------------------------
-    # 6.3 Validate the plan
-    # --------------------------------------------------------
-
-    plan = ExecutionPlan.model_validate(
-        response.tool_calls[0]["args"]
-    )
 
     execution_plan = [
         step.model_dump()
         for step in plan.steps
     ]
-
-    if not execution_plan and not plan.direct_response.strip():
-        raise ValueError(
-            "Empty execution plan requires a direct response."
-        )
-
-    # --------------------------------------------------------
-    # 6.4 Initialize workflow state
-    # --------------------------------------------------------
 
     return {
         "original_request": original_request,
@@ -446,6 +415,7 @@ def plan_execution(state: SupervisorState):
         "specialist_result": {
             "tool_results": [],
             "response": "",
+            "success": True,
         },
         "direct_response": plan.direct_response,
         "final_response": "",
@@ -453,41 +423,17 @@ def plan_execution(state: SupervisorState):
 
 
 # ============================================================
-# 7. EXECUTION NODE
+# 8. SPECIALIST EXECUTION NODE
 # ============================================================
-#
-# WHAT:
-# Execute exactly one specialist from the execution plan.
-#
-# WHY:
-# This is the common execution controller.
-#
-# It supports any ordered combination of:
-#   - Query Agent
-#   - Management Agent
-#
-# It does not contain separate logic for particular
-# task operations.
-#
-# The next specialist receives:
-#   1. Original user request.
-#   2. Its assigned instruction.
-#   3. Actual results from previous specialists.
-#   4. Identified task records from previous results.
-# ============================================================
-
 
 def execute_step(state: SupervisorState):
+    """Execute one specialist and store its verified results."""
 
     index = state["step_index"]
     step = state["execution_plan"][index]
 
     agent_name = step["agent"]
     instruction = step["instruction"]
-
-    # --------------------------------------------------------
-    # 7.1 Resolve specialist from registry
-    # --------------------------------------------------------
 
     specialist = SPECIALISTS.get(agent_name)
 
@@ -496,98 +442,166 @@ def execute_step(state: SupervisorState):
             f"Unknown specialist: {agent_name}"
         )
 
+    validate_agent_tool_access(agent_name)
+
     previous_results = state.get(
         "execution_results", []
     )
 
-    # --------------------------------------------------------
-    # 7.2 Extract structured records from previous steps
-    # --------------------------------------------------------
-
-    previous_task_records = extract_task_records(
+    # Get the latest verified records from a query step.
+    latest_task_records = get_latest_query_records(
         previous_results
     )
 
-    # --------------------------------------------------------
-    # 7.3 Construct the specialist's delegated context
-    # --------------------------------------------------------
+    latest_task_ids = [
+        record["task_id"]
+        for record in latest_task_records
+    ]
+
+    # Build a compact execution history.
+    delegated_history = []
+
+    for item in previous_results:
+
+        history_item = {
+            "agent": item.get("agent"),
+            "instruction": item.get("instruction"),
+            "success": item.get("success"),
+        }
+
+        records = extract_task_records(
+            item.get("tool_results", [])
+        )
+
+        if records:
+
+            if agent_name == "management_agent":
+
+                # Management needs verified task details.
+                history_item["task_records"] = records
+
+            else:
+
+                # Query agents only receive previous IDs.
+                # They must retrieve current records from DB.
+                history_item["task_ids"] = [
+                    record["task_id"]
+                    for record in records
+                ]
+
+        delegated_history.append(history_item)
 
     delegated_context = {
         "original_request": state["original_request"],
         "assigned_instruction": instruction,
-        "previous_execution_results": previous_results,
-        "identified_task_records": previous_task_records,
+        "previous_execution_results": delegated_history,
+
+        "identified_task_records": (
+            latest_task_records
+            if agent_name == "management_agent"
+            else []
+        ),
+
+        "identified_task_ids": latest_task_ids,
     }
 
-    delegated_message = (
-        "You are executing one assigned step in a larger "
-        "multi-agent workflow.\n\n"
+    delegated_message = f"""
+You are executing one assigned step in a larger workflow.
 
-        "Use the following structured context:\n\n"
+EXECUTION CONTEXT:
 
-        f"{json.dumps(delegated_context, default=str, indent=2)}\n\n"
+{json.dumps(delegated_context, indent=2, default=str)}
 
-        "IMPORTANT RULES:\n"
-        "1. Perform only your assigned instruction.\n"
-        "2. Use your registered tools for database operations.\n"
-        "3. Use verified task IDs from previous results when relevant.\n"
-        "4. Do not invent task IDs or database records.\n"
-        "5. Do not repeat an operation already completed.\n"
-        "6. Clearly report tool failures.\n"
-    )
+RULES:
 
-    # --------------------------------------------------------
-    # 7.4 Invoke the specialist
-    # --------------------------------------------------------
+1. Perform only your assigned instruction.
+2. Use your registered tools for database operations.
+3. Use actual task IDs from previous verified results.
+4. Never invent task IDs or database records.
+5. Do not repeat an operation already completed.
+6. Do not perform operations outside your responsibility.
+7. Clearly report tool failures.
+8. Do not claim an operation succeeded unless its tool result
+   confirms success.
+9. If you are the query_agent, execute a fresh database read
+   for this assigned retrieval step.
+10. If you are the management_agent, use the task ID from the
+    previous query result.
+"""
 
-    result = specialist.invoke(
-        {
-            "messages": [
-                HumanMessage(content=delegated_message)
-            ]
-        }
-    )
+    try:
 
-    specialist_messages = result.get("messages", [])
-
-    # --------------------------------------------------------
-    # 7.5 Extract actual tool results
-    # --------------------------------------------------------
-
-    tool_results = extract_tool_results(
-        specialist_messages
-    )
-
-    specialist_response = extract_agent_response(
-        specialist_messages
-    )
-
-    # --------------------------------------------------------
-    # 7.6 Validate specialist execution
-    # --------------------------------------------------------
-
-    used_tools = specialist_used_tools(
-        specialist_messages
-    )
-
-    failed = has_failed_result(
-        tool_results
-    )
-
-    # A planned specialist operation must execute a tool.
-    # Otherwise, it cannot be treated as a completed DB operation.
-    if not used_tools:
-
-        failed = True
-
-        specialist_response = (
-            specialist_response
-            or "The specialist did not execute a registered tool."
+        result = specialist.invoke(
+            {
+                "messages": [
+                    HumanMessage(content=delegated_message)
+                ]
+            }
         )
 
-    # --------------------------------------------------------
-    # 7.7 Create a structured execution result
-    # --------------------------------------------------------
+        specialist_messages = result.get("messages", [])
+
+        tool_results = extract_tool_results(
+            specialist_messages
+        )
+
+        specialist_response = extract_agent_response(
+            specialist_messages
+        )
+
+        used_tools = specialist_used_tools(
+            specialist_messages
+        )
+
+        # ----------------------------------------------------
+        # FAILURE HANDLING
+        # ----------------------------------------------------
+
+        if not used_tools:
+
+            failed = True
+
+            specialist_response = (
+                specialist_response
+                or "The specialist did not execute a registered tool."
+            )
+
+        elif not tool_results:
+
+            failed = True
+
+            specialist_response = (
+                specialist_response
+                or "The specialist did not return a tool result."
+            )
+
+        elif agent_name == "management_agent":
+
+            # A management step represents one planned operation.
+            # A successful final retry should not be marked as
+            # failed because of an earlier corrected attempt.
+            failed = has_failed_result(tool_results[-1])
+
+        else:
+
+            # Query steps must not silently ignore failed reads.
+            failed = has_failed_result(tool_results)
+
+    except Exception as error:
+
+        tool_results = [
+            {
+                "success": False,
+                "error": str(error),
+            }
+        ]
+
+        specialist_response = (
+            f"The {agent_name} encountered an execution error."
+        )
+
+        used_tools = False
+        failed = True
 
     step_result = {
         "agent": agent_name,
@@ -598,13 +612,7 @@ def execute_step(state: SupervisorState):
         "response": specialist_response,
     }
 
-    updated_results = previous_results + [
-        step_result
-    ]
-
-    # --------------------------------------------------------
-    # 7.8 Preserve results for main.py integration
-    # --------------------------------------------------------
+    updated_results = previous_results + [step_result]
 
     all_tool_results = [
         tool_result
@@ -614,162 +622,113 @@ def execute_step(state: SupervisorState):
 
     return {
         "execution_results": updated_results,
-
         "specialist_result": {
             "tool_results": all_tool_results,
             "response": specialist_response,
             "success": not failed,
         },
-
         "step_index": index + 1,
     }
 
 
 # ============================================================
-# 8. EXECUTION ROUTER
+# 9. EXECUTION ROUTER
 # ============================================================
-#
-# WHAT:
-# Decide whether to execute the next planned step or finish.
-#
-# WHY:
-# Execution order is controlled by the validated plan.
-# The LLM is not asked to choose the next agent repeatedly.
-#
-# If a specialist reports failure, dependent steps are stopped.
-# ============================================================
-
 
 def route_execution(state: SupervisorState):
+    """Continue only when the current step succeeds."""
 
-    results = state.get(
-        "execution_results", []
-    )
+    results = state.get("execution_results", [])
 
     if not results:
         return "finalize"
 
-    latest_result = results[-1]
-
-    # Stop dependent operations when the previous
-    # specialist did not successfully execute.
-    if not latest_result.get("success", False):
+    if not results[-1].get("success", False):
         return "finalize"
 
-    # Continue while planned steps remain.
-    if state["step_index"] < len(
-        state["execution_plan"]
-    ):
+    if state["step_index"] < len(state["execution_plan"]):
         return "execute_step"
 
     return "finalize"
 
 
 # ============================================================
-# 9. FINAL RESPONSE NODE
+# 10. FINAL RESPONSE NODE
 # ============================================================
-#
-# WHAT:
-# Assemble the final response from specialist results.
-#
-# WHY:
-# A second LLM call could contradict actual database results.
-#
-# Therefore, the Supervisor does not ask another LLM to
-# reinterpret the database output.
-#
-# Specialist responses are retained, while actual tool
-# results remain available as the source of truth.
-# ============================================================
-
 
 def finalize_response(state: SupervisorState):
+    """Build the final response from the latest relevant result."""
 
-    execution_plan = state.get(
-        "execution_plan", []
-    )
-
-    execution_results = state.get(
-        "execution_results", []
-    )
-
-    # --------------------------------------------------------
-    # 9.1 Handle general conversation
-    # --------------------------------------------------------
+    execution_plan = state.get("execution_plan", [])
+    execution_results = state.get("execution_results", [])
 
     if not execution_plan:
 
-        final_text = state.get(
-            "direct_response", ""
+        final_text = state.get("direct_response", "")
+
+    elif not execution_results:
+
+        final_text = (
+            "The requested operation could not be completed."
         )
 
     else:
 
-        response_parts = []
+        last_result = execution_results[-1]
 
-        # ----------------------------------------------------
-        # 9.2 Process every executed specialist step
-        # ----------------------------------------------------
+        if not last_result.get("success", False):
 
-        for result in execution_results:
-
-            agent_name = result["agent"]
-            tool_results = result.get("tool_results", [])
-            specialist_response = result.get("response", "")
-
-            # Explicit failure takes precedence over
-            # a specialist's potentially misleading wording.
-            if not result.get("success", False):
-
-                response_parts.append(
-                    f"The {agent_name} could not complete its "
-                    "assigned operation. "
-                    f"Result: {json.dumps(tool_results, default=str)}"
+            # Display a clean specialist response instead of
+            # exposing internal tool JSON.
+            final_text = (
+                last_result.get("response")
+                or (
+                    f"The {last_result.get('agent')} could not "
+                    "complete the requested operation. "
+                    "Please check the task details and try again."
                 )
+            )
 
-                break
+        else:
 
-            # Preserve deletion confirmation information.
+            last_tool_results = last_result.get(
+                "tool_results", []
+            )
+
             confirmation_required = any(
                 isinstance(item, dict)
                 and item.get("confirmation_required")
-                for item in tool_results
+                for item in last_tool_results
             )
 
             if confirmation_required:
 
-                response_parts.append(
-                    specialist_response
-                    or "Please confirm whether you want to delete the task."
+                final_text = (
+                    last_result.get("response")
+                    or "Please confirm whether you want to delete this task."
                 )
 
-                continue
+            elif last_result.get("agent") == "query_agent":
 
-            # Prefer the specialist response for ordinary
-            # successful operations.
-            if specialist_response:
-                response_parts.append(
-                    specialist_response
+                # A workflow ending in a query must present
+                # the latest database retrieval.
+                final_text = (
+                    last_result.get("response")
+                    or "The task details were retrieved successfully."
                 )
 
             else:
 
-                # If no response exists, show actual tool output.
-                response_parts.append(
-                    json.dumps(
-                        tool_results,
-                        default=str,
-                        indent=2,
-                    )
-                )
+                # For workflows ending with management,
+                # include successful specialist responses.
+                response_parts = [
+                    item.get("response", "")
+                    for item in execution_results
+                    if item.get("success")
+                    and item.get("response")
+                ]
 
-        final_text = "\n\n".join(
-            part for part in response_parts if part
-        )
-
-    # --------------------------------------------------------
-    # 9.3 Ensure a valid final response
-    # --------------------------------------------------------
+                final_text = "\n\n".join(response_parts)
 
     if not final_text:
         final_text = (
@@ -777,10 +736,6 @@ def finalize_response(state: SupervisorState):
         )
 
     final_text = clean_response(final_text)
-
-    # --------------------------------------------------------
-    # 9.4 Return final result
-    # --------------------------------------------------------
 
     return {
         "final_response": final_text,
@@ -791,127 +746,45 @@ def finalize_response(state: SupervisorState):
 
 
 # ============================================================
-# 10. BUILD SUPERVISOR GRAPH
+# 11. BUILD SUPERVISOR GRAPH
 # ============================================================
-#
-# WHAT:
-# Connect planning, execution, routing, and finalization.
-#
-# WHY:
-# LangGraph controls the order and lifecycle of execution.
-#
-# GRAPH:
-#
-# START
-#   |
-# PLAN
-#   |
-# EXECUTE STEP
-#   |
-# ROUTE
-#   |--------------------|
-#   |                    |
-# Next step            FINISH
-#   |                    |
-# EXECUTE STEP         FINALIZE
-#                        |
-#                       END
-# ============================================================
-
 
 workflow = StateGraph(SupervisorState)
 
+workflow.add_node("plan", plan_execution)
+workflow.add_node("execute_step", execute_step)
+workflow.add_node("finalize", finalize_response)
 
-# Register nodes.
-workflow.add_node(
-    "plan",
-    plan_execution,
-)
-
-workflow.add_node(
-    "execute_step",
-    execute_step,
-)
-
-workflow.add_node(
-    "finalize",
-    finalize_response,
-)
-
-
-# ------------------------------------------------------------
-# 10.1 Entry point
-# ------------------------------------------------------------
-
-workflow.add_edge(
-    START,
-    "plan",
-)
-
-
-# ------------------------------------------------------------
-# 10.2 Planning router
-# ------------------------------------------------------------
+workflow.add_edge(START, "plan")
 
 workflow.add_conditional_edges(
     "plan",
-
     lambda state: (
         "execute_step"
         if state["execution_plan"]
         else "finalize"
     ),
-
     {
         "execute_step": "execute_step",
         "finalize": "finalize",
     },
 )
-
-
-# ------------------------------------------------------------
-# 10.3 Sequential execution router
-# ------------------------------------------------------------
 
 workflow.add_conditional_edges(
     "execute_step",
     route_execution,
-
     {
         "execute_step": "execute_step",
         "finalize": "finalize",
     },
 )
 
-
-# ------------------------------------------------------------
-# 10.4 Final destination
-# ------------------------------------------------------------
-
-workflow.add_edge(
-    "finalize",
-    END,
-)
+workflow.add_edge("finalize", END)
 
 
 # ============================================================
-# 11. COMPILE WITH MEMORY CHECKPOINTING
+# 12. COMPILE WITH CONVERSATION MEMORY
 # ============================================================
-#
-# WHAT:
-# Compile the Supervisor graph with MemorySaver.
-#
-# WHY:
-# Preserve conversation history across turns using the same
-# thread_id supplied by main.py.
-#
-# Supports:
-#   - get_state()
-#   - update_state()
-#   - Conversation history
-#   - Application-level deletion confirmation
-# ============================================================
-
 
 memory = MemorySaver()
 
