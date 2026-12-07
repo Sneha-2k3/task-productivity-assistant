@@ -8,7 +8,7 @@ from langchain_ollama import ChatOllama
 from app.config import OLLAMA_BASE_URL, OLLAMA_MODEL
 from app.agent.state import AgentState
 from app.agent.prompts import MANAGEMENT_AGENT_PROMPT
-from app.tools.task_tools import management_tools
+from app.tools.registry import get_tools_for_agent, validate_agent_tool_access
 
 
 # 1. INITIALIZE LOCAL LLM
@@ -20,9 +20,10 @@ management_llm = ChatOllama(
 
 
 # 2. BIND MANAGEMENT TOOLS
-management_llm_with_tools = management_llm.bind_tools(
-    management_tools
-)
+validate_agent_tool_access('management_agent')
+management_tools = get_tools_for_agent('management_agent')
+
+management_llm_with_tools = management_llm.bind_tools(management_tools)
 
 
 # 3. MANAGEMENT AGENT NODE

@@ -1,17 +1,18 @@
 
-import json
 import uuid
 
 from langchain_core.messages import (
     HumanMessage,
     AIMessage,
-    ToolMessage,
 )
 
 from app.agent.supervisor import supervisor_graph
 from app.database.operations import delete_task as db_delete_task
 
 
+# ============================================================
+# 1. DELETION CONFIRMATION EXTRACTION
+# ============================================================
 
 def extract_pending_deletion(specialist_result):
     """Extract deletion confirmation from specialist tool results."""
@@ -32,6 +33,10 @@ def extract_pending_deletion(specialist_result):
     return None
 
 
+# ============================================================
+# 2. FINAL RESPONSE EXTRACTION
+# ============================================================
+
 def get_final_response(messages):
     """Return the final assistant response without thinking content."""
 
@@ -42,6 +47,7 @@ def get_final_response(messages):
             and not message.tool_calls
             and message.content
         ):
+
             content = message.content.strip()
 
             # Remove Qwen3 thinking content.
@@ -54,6 +60,11 @@ def get_final_response(messages):
             return content if content else None
 
     return None
+
+
+# ============================================================
+# 3. MAIN APPLICATION
+# ============================================================
 
 def run_application():
 
@@ -78,6 +89,7 @@ def run_application():
         user_input = input("You: ").strip()
 
         if user_input.lower() == "exit":
+
             print("\nAssistant: Goodbye!")
             break
 
@@ -85,7 +97,7 @@ def run_application():
             continue
 
         # ==================================================
-        # 1. HANDLE DELETION CONFIRMATION
+        # 3.1 HANDLE DELETION CONFIRMATION
         # ==================================================
 
         if pending_delete_task_id is not None:
@@ -97,21 +109,29 @@ def run_application():
                 task_id = pending_delete_task_id
 
                 try:
+
                     result = db_delete_task(task_id)
 
                     if result.get("success"):
+
                         response = (
                             f"Task {task_id} has been "
                             "deleted successfully."
                         )
+
                     else:
+
                         response = (
                             f"Could not delete task {task_id}. "
                             f"{result.get('message', '')}"
                         )
 
-                except Exception as error:
-                    response = f"Deletion failed: {error}"
+                except Exception:
+
+                    response = (
+                        f"Deletion of task {task_id} failed. "
+                        "Please try again."
+                    )
 
                 print("\nAssistant:", response)
 
@@ -157,7 +177,7 @@ def run_application():
             continue
 
         # ==================================================
-        # 2. GET EXISTING CONVERSATION STATE
+        # 3.2 GET EXISTING CONVERSATION STATE
         # ==================================================
 
         previous_state = supervisor_graph.get_state(config)
@@ -171,7 +191,7 @@ def run_application():
         previous_message_count = len(previous_messages)
 
         # ==================================================
-        # 3. INVOKE SUPERVISOR GRAPH
+        # 3.3 INVOKE SUPERVISOR GRAPH
         # ==================================================
 
         try:
@@ -191,7 +211,7 @@ def run_application():
             ]
 
             # ==================================================
-            # 4. CHECK FOR DELETION REQUEST
+            # 3.4 CHECK FOR DELETION REQUEST
             # ==================================================
 
             pending_id = extract_pending_deletion(
@@ -202,7 +222,7 @@ def run_application():
                 pending_delete_task_id = int(pending_id)
 
             # ==================================================
-            # 5. DISPLAY FINAL ASSISTANT RESPONSE
+            # 3.5 DISPLAY FINAL ASSISTANT RESPONSE
             # ==================================================
 
             final_response = get_final_response(new_messages)
@@ -219,6 +239,7 @@ def run_application():
                 )
 
             if pending_delete_task_id is not None:
+
                 print(
                     f"\nDo you confirm deletion of task "
                     f"{pending_delete_task_id}? "
@@ -227,14 +248,19 @@ def run_application():
 
             print()
 
-        except Exception as error:
+        except Exception:
 
-            print("\nAssistant: Something went wrong.")
-            print("Error:", error)
-            print()
+            print(
+                "\nAssistant: Something went wrong while "
+                "processing your request. Please try again.\n"
+            )
 
     print("Application closed.")
 
+
+# ============================================================
+# 4. APPLICATION ENTRY POINT
+# ============================================================
 
 if __name__ == "__main__":
     run_application()
