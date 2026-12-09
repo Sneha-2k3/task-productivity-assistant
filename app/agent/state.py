@@ -1,12 +1,12 @@
 
-from langgraph.graph import MessagesState  #It is a prebuilt LangGraph state structure that contains a message list.
+from langgraph.graph import MessagesState
 
 
 class AgentState(MessagesState):
     """Shared message state for specialist agents."""
     pass
 
-#This extends the basic message state with information required by the Supervisor.
+
 class SupervisorState(AgentState, total=False):
     """Shared state for planning and executing specialist workflows."""
 
@@ -29,3 +29,6 @@ class SupervisorState(AgentState, total=False):
 
     # Final response.
     final_response: str
+
+    # Relevant long-term memories retrieved for the current request.
+    relevant_memories: list[str]
