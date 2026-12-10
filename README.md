@@ -13,7 +13,14 @@ A chat-based task manager powered by a local LLM and a multi-agent LangGraph wor
 
 ## Tech stack
 
-<img width="2578" height="2738" alt="system_workflow" src="https://github.com/user-attachments/assets/0e2ee626-29c3-4c33-8b8f-bae6f94d0f2f" />
+Layer	Technology
+Language	Python 3
+LLM runtime	Ollama (default qwen3:4b)
+Agent framework	LangChain, LangGraph, langchain-ollama
+Structured output	Pydantic with JSON-schema output
+Database	MySQL (mysql-connector-python, PyMySQL checkpointer)
+UI	Streamlit
+Config	python-dotenv
 
 
 | Layer | Technology |
